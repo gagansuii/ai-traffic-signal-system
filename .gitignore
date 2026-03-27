@@ -58,6 +58,10 @@ weights/
 # Logs
 *.log
 logs/
+.run-logs/
 
 # OS
 Thumbs.db
+
+# Local tool state
+backend/Ultralytics/

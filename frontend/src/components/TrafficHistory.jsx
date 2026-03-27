@@ -23,7 +23,7 @@ function TrafficHistory({ history }) {
         <TrendingUp className="w-16 h-16 text-slate-600 mx-auto mb-4" />
         <p className="text-slate-400 text-lg">No traffic history available</p>
         <p className="text-slate-500 text-sm mt-2">
-          History will appear here once Supabase logging is configured
+          History appears after processing starts. Supabase is only needed for persistent storage.
         </p>
       </div>
     )

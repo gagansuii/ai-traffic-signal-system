@@ -3,16 +3,19 @@ Main Flask Application for AI-Based Adaptive Traffic Signal Control System
 Handles vehicle detection using YOLOv8 and adaptive signal timing
 """
 
+import os
+from pathlib import Path
+
+os.environ.setdefault("YOLO_CONFIG_DIR", os.path.dirname(__file__))
+
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import cv2
 import numpy as np
 from ultralytics import YOLO
-import os
 from datetime import datetime
 import threading
 import time
-from collections import defaultdict
 from supabase_logger import SupabaseLogger
 
 app = Flask(__name__)
@@ -29,12 +32,21 @@ signal_start_time = time.time()
 traffic_history = []
 processing_video = False
 video_path = None
+current_detection_mode = "yolo"
+last_history_signature = None
+last_history_timestamp = 0
 
 # Initialize Supabase logger
 supabase_logger = SupabaseLogger()
 
 # Vehicle classes from COCO dataset
 VEHICLE_CLASSES = ['car', 'motorcycle', 'bus', 'truck']
+LANE_REGIONS = {
+    "North": (0.38, 0.0, 0.62, 0.5),
+    "South": (0.38, 0.5, 0.62, 1.0),
+    "East": (0.5, 0.38, 1.0, 0.62),
+    "West": (0.0, 0.38, 0.5, 0.62),
+}
 
 def load_model():
     """Load YOLOv8 model"""
@@ -44,7 +56,6 @@ def load_model():
         model_path = os.path.join(os.path.dirname(__file__), 'yolov8n.pt')
         if not os.path.exists(model_path):
             print("Downloading YOLOv8 model...")
-            from ultralytics import YOLO
             model = YOLO('yolov8n.pt')  # This will auto-download
         else:
             model = YOLO(model_path)
@@ -54,11 +65,96 @@ def load_model():
         print(f"Error loading model: {e}")
         return False
 
+def resolve_video_source(video_source):
+    """Resolve numeric, relative, and absolute video sources."""
+    if isinstance(video_source, str):
+        video_source = video_source.strip()
+        if not video_source:
+            return 0
+        if video_source.isdigit():
+            return int(video_source)
+
+        source_path = Path(video_source).expanduser()
+        backend_dir = Path(__file__).resolve().parent
+        candidates = [source_path]
+        if not source_path.is_absolute():
+            candidates.insert(0, (backend_dir / source_path).resolve())
+            candidates.insert(1, (backend_dir.parent / source_path).resolve())
+
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+
+        return str(source_path)
+
+    return video_source
+
+def select_detection_mode(video_source):
+    """Use classical CV for the bundled synthetic demo videos."""
+    if isinstance(video_source, str):
+        normalized_source = video_source.replace("\\", "/").lower()
+        if "sample_videos" in normalized_source or "traffic_sample" in normalized_source:
+            return "synthetic"
+    return "yolo"
+
+def count_synthetic_vehicles(frame):
+    """Count brightly colored synthetic vehicles in the generated demo videos."""
+    if frame is None or frame.size == 0:
+        return 0
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 70, 70), (179, 255, 255))
+
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return sum(1 for contour in contours if 600 <= cv2.contourArea(contour) <= 15000)
+
+def record_history_snapshot(force=False):
+    """Store recent traffic snapshots locally for the dashboard history table."""
+    global last_history_signature, last_history_timestamp
+
+    if not force and not processing_video:
+        return
+
+    signature = (
+        current_active_lane,
+        tuple(current_lane_counts[lane] for lane in ("North", "South", "East", "West")),
+        tuple(signal_timings[lane] for lane in ("North", "South", "East", "West")),
+    )
+    now = time.time()
+
+    if not force:
+        if signature == last_history_signature:
+            return
+        if now - last_history_timestamp < 2:
+            return
+
+    traffic_history.append({
+        "timestamp": datetime.now().isoformat(),
+        "lane": current_active_lane,
+        "vehicle_count": current_lane_counts[current_active_lane],
+        "signal_time": signal_timings[current_active_lane],
+        "north_count": current_lane_counts["North"],
+        "south_count": current_lane_counts["South"],
+        "east_count": current_lane_counts["East"],
+        "west_count": current_lane_counts["West"],
+    })
+    if len(traffic_history) > 100:
+        del traffic_history[:-100]
+
+    last_history_signature = signature
+    last_history_timestamp = now
+
 def count_vehicles(frame):
     """Count vehicles in a frame using YOLOv8"""
-    global model
+    global model, current_detection_mode
+    if current_detection_mode == "synthetic":
+        return count_synthetic_vehicles(frame)
     if model is None:
-        return 0
+        return count_synthetic_vehicles(frame)
     
     try:
         results = model(frame, verbose=False)
@@ -114,14 +210,6 @@ def process_video_stream(video_source):
     
     cap = cv2.VideoCapture(video_source)
     
-    # Simulate 4 lanes by dividing frame into quadrants
-    lane_positions = {
-        "North": (0, 0, 0.5, 0.5),    # Top-left quadrant
-        "South": (0.5, 0.5, 1, 1),    # Bottom-right quadrant
-        "East": (0.5, 0, 1, 0.5),     # Top-right quadrant
-        "West": (0, 0.5, 0.5, 1)      # Bottom-left quadrant
-    }
-    
     while processing_video and cap.isOpened():
         ret, frame = cap.read()
         if not ret:
@@ -132,7 +220,7 @@ def process_video_stream(video_source):
         height, width = frame.shape[:2]
         
         # Process each lane
-        for lane, (x1, y1, x2, y2) in lane_positions.items():
+        for lane, (x1, y1, x2, y2) in LANE_REGIONS.items():
             # Extract lane region
             x1_px, y1_px = int(width * x1), int(height * y1)
             x2_px, y2_px = int(width * x2), int(height * y2)
@@ -144,6 +232,7 @@ def process_video_stream(video_source):
         
         # Update signal timings
         signal_timings = calculate_adaptive_timing(current_lane_counts)
+        record_history_snapshot()
         
         # Small delay to prevent excessive processing
         time.sleep(0.5)
@@ -170,6 +259,8 @@ def signal_controller():
             "all_counts": current_lane_counts.copy()
         }
         supabase_logger.log_traffic_event(log_data)
+        if processing_video:
+            record_history_snapshot(force=True)
         
         # Wait for signal duration
         time.sleep(current_time)
@@ -190,6 +281,9 @@ def get_status():
             "lane_counts": current_lane_counts,
             "signal_timings": signal_timings,
             "remaining_time": remaining,
+            "is_processing": processing_video,
+            "detection_mode": current_detection_mode,
+            "video_source": video_path,
             "timestamp": datetime.now().isoformat()
         }
     }
@@ -204,6 +298,8 @@ def get_history():
     """Get traffic history from Supabase"""
     try:
         history = supabase_logger.get_recent_logs(limit=50)
+        if not history:
+            history = list(reversed(traffic_history[-50:]))
         print(f"[API] GET /api/history - Retrieved {len(history) if history else 0} records")
         return jsonify({
             "success": True,
@@ -219,12 +315,13 @@ def get_history():
 @app.route('/api/start', methods=['POST'])
 def start_processing():
     """Start video processing"""
-    global processing_video, video_path
+    global processing_video, video_path, current_detection_mode, last_history_signature, last_history_timestamp
     
     data = request.json
-    video_source = data.get('video_path', 0)  # 0 for webcam
+    requested_source = data.get('video_path', 0)  # 0 for webcam
+    video_source = resolve_video_source(requested_source)
     
-    print(f"[API] POST /api/start - Request received with video_source: {video_source}")
+    print(f"[API] POST /api/start - Request received with video_source: {requested_source}, resolved: {video_source}")
     
     if processing_video:
         print("[API] POST /api/start - Already processing, returning 400")
@@ -232,9 +329,22 @@ def start_processing():
             "success": False,
             "message": "Already processing"
         }), 400
+
+    test_cap = cv2.VideoCapture(video_source)
+    if not test_cap.isOpened():
+        test_cap.release()
+        print(f"[API] POST /api/start - Failed to open video source: {video_source}")
+        return jsonify({
+            "success": False,
+            "message": f"Unable to open video source: {requested_source}"
+        }), 400
+    test_cap.release()
     
     processing_video = True
     video_path = video_source
+    current_detection_mode = select_detection_mode(video_source)
+    last_history_signature = None
+    last_history_timestamp = 0
     
     # Start video processing in background thread
     thread = threading.Thread(target=process_video_stream, args=(video_source,))
@@ -251,6 +361,8 @@ def start_processing():
 def stop_processing():
     """Stop video processing"""
     global processing_video
+    if processing_video:
+        record_history_snapshot(force=True)
     processing_video = False
     
     print("[API] POST /api/stop - Processing stopped")
@@ -291,5 +403,5 @@ if __name__ == '__main__':
     print("  GET  /api/health   - Health check")
     print("=" * 50)
     
-    # NOTE: debug=True is for development only. Set to False in production.
-    app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
+    debug_mode = os.getenv("FLASK_DEBUG", "0") == "1"
+    app.run(host='0.0.0.0', port=5000, debug=debug_mode, threaded=True, use_reloader=debug_mode)

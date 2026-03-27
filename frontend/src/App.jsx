@@ -73,6 +73,7 @@ function App() {
       })
       if (response.data.success) {
         setTrafficData(response.data.data)
+        setIsProcessing(Boolean(response.data.data?.is_processing))
         setError(null)
         setIsConnected(true)
       } else {
@@ -124,10 +125,12 @@ function App() {
         console.log('[FlowSense] Processing started successfully')
         setIsProcessing(true)
         setError(null)
+        await fetchStatus()
+        await fetchHistory()
       }
     } catch (err) {
       console.error('[FlowSense] Error starting processing:', err)
-      setError('Failed to start processing')
+      setError(err.response?.data?.message || 'Failed to start processing')
     }
   }
 
@@ -139,6 +142,8 @@ function App() {
         console.log('[FlowSense] Processing stopped successfully')
         setIsProcessing(false)
         setError(null)
+        await fetchStatus()
+        await fetchHistory()
       }
     } catch (err) {
       console.error('[FlowSense] Error stopping processing:', err)
